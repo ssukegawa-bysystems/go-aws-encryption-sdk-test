@@ -1,0 +1,11 @@
+# Environment
+.env
+
+# Test data
+ciphertext.b64
+ciphertext.bin
+plaintext.txt
+decrypted.txt
+
+# Go
+bin/cyphertext.bin
