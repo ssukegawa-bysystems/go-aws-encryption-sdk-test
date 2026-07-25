@@ -1,12 +1,26 @@
 package main
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/binary"
 	"fmt"
 	"os"
 	"strings"
+
+	"github.com/aws/aws-sdk-go-v2/config"
+	"github.com/aws/aws-sdk-go-v2/service/kms"
 )
+
+type EncryptedDataKey struct {
+	keyProviderID    string
+	encryptedDataKey []byte
+	keyProviderInfo  string
+}
+
+var encryptedDataKeys []EncryptedDataKey
+
+var encryptionContext = make(map[string]string)
 
 func readUint16(data []byte, offset int, label string) (int, int) {
 	const fieldLen = 2
@@ -79,14 +93,14 @@ func readBytes(
 	return offset, value
 }
 
-func readString(data []byte, offset int, length int, label string) int {
+func readString(data []byte, offset int, length int, label string) (int, string) {
 	if offset+length > len(data) {
 		panic(fmt.Sprintf("%s: not enough bytes", label))
 	}
 	val := data[offset : offset+length]
 	offset += length
 	fmt.Printf("%s: %q\n", label, string(val))
-	return offset
+	return offset, string(val)
 }
 
 func parseAAD(aad []byte) {
@@ -109,7 +123,8 @@ func parseAAD(aad []byte) {
 			"Key Length",
 		)
 
-		aadOffset = readString(
+		var key string
+		aadOffset, key = readString(
 			aad,
 			aadOffset,
 			keyLength,
@@ -123,12 +138,15 @@ func parseAAD(aad []byte) {
 			"Value Length",
 		)
 
-		aadOffset = readString(
+		var value string
+		aadOffset, value = readString(
 			aad,
 			aadOffset,
 			valueLength,
 			"Value",
 		)
+
+		encryptionContext[key] = value
 	}
 
 	fmt.Printf("AAD offset: %d\n", aadOffset)
@@ -153,7 +171,8 @@ func parseEncryptedDataKey(data []byte, offset int, index int) int {
 		"Key Provider ID Length",
 	)
 
-	offset, _ = readBytes(
+	var keyProviderIDBytes []byte
+	offset, keyProviderIDBytes = readBytes(
 		data,
 		offset,
 		keyProviderIDLength,
@@ -167,7 +186,8 @@ func parseEncryptedDataKey(data []byte, offset int, index int) int {
 		"Key Provider Information Length",
 	)
 
-	offset, _ = readBytes(
+	var keyProviderInfoBytes []byte
+	offset, keyProviderInfoBytes = readBytes(
 		data,
 		offset,
 		keyProviderInfoLength,
@@ -181,12 +201,20 @@ func parseEncryptedDataKey(data []byte, offset int, index int) int {
 		"Encrypted Data Key Length",
 	)
 
-	offset, _ = readBytes(
+	var encryptedDataKey []byte
+	offset, encryptedDataKey = readBytes(
 		data,
 		offset,
 		encryptedDataKeyLength,
 		"Encrypted Data Key",
 	)
+
+	edk := EncryptedDataKey{
+		keyProviderID:    string(keyProviderIDBytes),
+		encryptedDataKey: encryptedDataKey,
+		keyProviderInfo:  string(keyProviderInfoBytes),
+	}
+	encryptedDataKeys = append(encryptedDataKeys, edk)
 
 	return offset
 }
@@ -196,6 +224,7 @@ func parseEncryptedDataKey(data []byte, offset int, index int) int {
  * https://docs.aws.amazon.com/encryption-sdk/latest/developer-guide/message-format.html
  */
 func main() {
+
 	fileName := "./ciphertext.b64"
 
 	data, err := os.ReadFile(fileName)
@@ -389,4 +418,43 @@ func main() {
 			len(base64Decoded),
 		))
 	}
+
+	fmt.Printf("Encryption Context Count: %d\n", len(encryptionContext))
+	fmt.Printf("Encrypted Data Key Count: %d\n", len(encryptedDataKeys))
+
+	// Decrypt DataKey
+	kmsKeyID := os.Getenv("KMS_KEY_ID")
+	const stringToEncrypt = "hello encryption sdk"
+
+	if kmsKeyID == "" {
+		panic("missing kmsKeyID")
+	}
+
+	cfg, err := config.LoadDefaultConfig(context.TODO())
+	if err != nil {
+		panic(err)
+	}
+
+	kmsClient := kms.NewFromConfig(cfg, func(o *kms.Options) {
+		o.Region = "ap-northeast-1"
+	})
+
+	for _, edk := range encryptedDataKeys {
+		// https://pkg.go.dev/github.com/aws/aws-sdk-go-v2/service/kms
+		if edk.keyProviderID == "aws-kms" {
+			input := &kms.DecryptInput{
+				CiphertextBlob:    edk.encryptedDataKey,
+				EncryptionContext: encryptionContext,
+				KeyId:             &edk.keyProviderInfo,
+			}
+			decResult, err := kmsClient.Decrypt(context.TODO(), input)
+
+			if err != nil {
+				panic("failed to decrypt data key")
+			}
+
+			fmt.Printf("Plaintext Data Key length: %d\n", len(decResult.Plaintext))
+		}
+	}
+
 }
