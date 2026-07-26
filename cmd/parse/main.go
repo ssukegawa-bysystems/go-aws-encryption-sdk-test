@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/aes"
+	"crypto/cipher"
 	"crypto/hkdf"
 	"crypto/sha512"
 	"crypto/subtle"
@@ -369,13 +371,15 @@ func main() {
 		))
 	}
 
-	offset, _ = readUint32(
+	var sequenceNumber uint32
+	offset, sequenceNumber = readUint32(
 		base64Decoded,
 		offset,
 		"Sequence Number",
 	)
 
-	offset, _ = readBytes(
+	var iv []byte
+	offset, iv = readBytes(
 		base64Decoded,
 		offset,
 		12,
@@ -389,14 +393,16 @@ func main() {
 		"Encrypted Content Length",
 	)
 
-	offset, _ = readBytes(
+	var encryptedContent []byte
+	offset, encryptedContent = readBytes(
 		base64Decoded,
 		offset,
 		int(encryptedContentLength),
 		"Encrypted Content",
 	)
 
-	offset, _ = readBytes(
+	var authenticationTag []byte
+	offset, authenticationTag = readBytes(
 		base64Decoded,
 		offset,
 		16,
@@ -511,4 +517,44 @@ func main() {
 		panic("usable encrypted data key was not found")
 	}
 
+	// decrypt
+	// https://pkg.go.dev/crypto/cipher
+
+	// https://docs.aws.amazon.com/encryption-sdk/latest/developer-guide/body-aad-reference.html
+	var bodyAAD []byte
+	bodyAAD = append(bodyAAD, messageID...)
+	bodyAAD = append(bodyAAD, []byte("AWSKMSEncryptionClient Final Frame")...)
+
+	sequenceNumberBytes := make([]byte, 4)
+	binary.BigEndian.PutUint32(sequenceNumberBytes, sequenceNumber)
+	bodyAAD = append(bodyAAD, sequenceNumberBytes...)
+
+	contentLengthBytes := make([]byte, 8)
+	binary.BigEndian.PutUint64(contentLengthBytes, uint64(encryptedContentLength))
+	bodyAAD = append(bodyAAD, contentLengthBytes...)
+
+	block, err := aes.NewCipher(derivedKey)
+	if err != nil {
+		panic(err)
+	}
+
+	aesGCM, err := cipher.NewGCM(block)
+	if err != nil {
+		panic(err)
+	}
+
+	ciphertextWithTag := append([]byte{}, encryptedContent...)
+	ciphertextWithTag = append(ciphertextWithTag, authenticationTag...)
+
+	plaintext, err := aesGCM.Open(
+		nil,
+		iv,
+		ciphertextWithTag,
+		bodyAAD,
+	)
+	if err != nil {
+		panic(err)
+	}
+
+	fmt.Printf("Plaintext: %s", plaintext)
 }
