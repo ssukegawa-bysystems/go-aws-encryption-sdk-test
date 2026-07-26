@@ -1,12 +1,29 @@
 package main
 
 import (
+	"context"
+	"crypto/hkdf"
+	"crypto/sha512"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/binary"
 	"fmt"
 	"os"
 	"strings"
+
+	"github.com/aws/aws-sdk-go-v2/config"
+	"github.com/aws/aws-sdk-go-v2/service/kms"
 )
+
+type EncryptedDataKey struct {
+	keyProviderID    string
+	encryptedDataKey []byte
+	keyProviderInfo  string
+}
+
+var encryptedDataKeys []EncryptedDataKey
+
+var encryptionContext = make(map[string]string)
 
 func readUint16(data []byte, offset int, label string) (int, int) {
 	const fieldLen = 2
@@ -79,14 +96,23 @@ func readBytes(
 	return offset, value
 }
 
-func readString(data []byte, offset int, length int, label string) int {
+func readString(
+	data []byte,
+	offset int,
+	length int,
+	label string,
+) (int, string) {
 	if offset+length > len(data) {
 		panic(fmt.Sprintf("%s: not enough bytes", label))
 	}
-	val := data[offset : offset+length]
+
+	raw := data[offset : offset+length]
+	value := string(raw)
 	offset += length
-	fmt.Printf("%s: %q\n", label, string(val))
-	return offset
+
+	fmt.Printf("%s: %q\n", label, value)
+
+	return offset, value
 }
 
 func parseAAD(aad []byte) {
@@ -98,7 +124,6 @@ func parseAAD(aad []byte) {
 		aadOffset,
 		"Key-Value Pair Count",
 	)
-
 	for cnt := range keyValuePairCount {
 		fmt.Printf("--- pair[%d] ---\n", cnt)
 
@@ -109,7 +134,8 @@ func parseAAD(aad []byte) {
 			"Key Length",
 		)
 
-		aadOffset = readString(
+		var key string
+		aadOffset, key = readString(
 			aad,
 			aadOffset,
 			keyLength,
@@ -123,12 +149,15 @@ func parseAAD(aad []byte) {
 			"Value Length",
 		)
 
-		aadOffset = readString(
+		var value string
+		aadOffset, value = readString(
 			aad,
 			aadOffset,
 			valueLength,
 			"Value",
 		)
+
+		encryptionContext[key] = value
 	}
 
 	fmt.Printf("AAD offset: %d\n", aadOffset)
@@ -153,7 +182,8 @@ func parseEncryptedDataKey(data []byte, offset int, index int) int {
 		"Key Provider ID Length",
 	)
 
-	offset, _ = readBytes(
+	var keyProviderIDBytes []byte
+	offset, keyProviderIDBytes = readBytes(
 		data,
 		offset,
 		keyProviderIDLength,
@@ -167,7 +197,8 @@ func parseEncryptedDataKey(data []byte, offset int, index int) int {
 		"Key Provider Information Length",
 	)
 
-	offset, _ = readBytes(
+	var keyProviderInfoBytes []byte
+	offset, keyProviderInfoBytes = readBytes(
 		data,
 		offset,
 		keyProviderInfoLength,
@@ -181,12 +212,21 @@ func parseEncryptedDataKey(data []byte, offset int, index int) int {
 		"Encrypted Data Key Length",
 	)
 
-	offset, _ = readBytes(
+	var encryptedDataKey []byte
+	offset, encryptedDataKey = readBytes(
 		data,
 		offset,
 		encryptedDataKeyLength,
 		"Encrypted Data Key",
 	)
+
+	edk := EncryptedDataKey{
+		keyProviderID:    string(keyProviderIDBytes),
+		encryptedDataKey: encryptedDataKey,
+		keyProviderInfo:  string(keyProviderInfoBytes),
+	}
+
+	encryptedDataKeys = append(encryptedDataKeys, edk)
 
 	return offset
 }
@@ -229,7 +269,8 @@ func main() {
 	)
 	fmt.Printf("Algorithm ID: 0x%04x\n", algorithmID)
 
-	offset, _ = readBytes(
+	var messageID []byte
+	offset, messageID = readBytes(
 		base64Decoded,
 		offset,
 		32,
@@ -293,7 +334,8 @@ func main() {
 
 	// Determined by the algorithm that generated the message.
 	// AES-GCM:32
-	offset, _ = readBytes(
+	var algorithmSuitData []byte
+	offset, algorithmSuitData = readBytes(
 		base64Decoded,
 		offset,
 		32,
@@ -389,4 +431,84 @@ func main() {
 			len(base64Decoded),
 		))
 	}
+
+	fmt.Printf("Encryption Context Count: %d\n", len(encryptionContext))
+	fmt.Printf("Encrypted Data Key Count: %d\n", len(encryptedDataKeys))
+
+	// Decrypt DataKey
+	cfg, err := config.LoadDefaultConfig(context.TODO())
+	if err != nil {
+		panic(err)
+	}
+
+	kmsClient := kms.NewFromConfig(cfg, func(o *kms.Options) {
+		o.Region = "ap-northeast-1"
+	})
+
+	// DataKey が複数登録されていたとしても、1 つ入手できれば良い
+	var derivedKey []byte
+	for _, edk := range encryptedDataKeys {
+
+		// https://pkg.go.dev/github.com/aws/aws-sdk-go-v2/service/kms
+		if edk.keyProviderID == "aws-kms" {
+			input := &kms.DecryptInput{
+				CiphertextBlob:    edk.encryptedDataKey,
+				EncryptionContext: encryptionContext,
+				KeyId:             &edk.keyProviderInfo,
+			}
+			decResult, err := kmsClient.Decrypt(context.TODO(), input)
+
+			if err != nil {
+				// この EDK は使えないので次を試す
+				continue
+			}
+
+			fmt.Printf("Plaintext Data Key length: %d\n", len(decResult.Plaintext))
+
+			// hkdf
+			algorithmIDBytes := []byte{0x05, 0x78}
+			info := append(algorithmIDBytes, []byte("DERIVEKEY")...)
+
+			key, err := hkdf.Key(
+				sha512.New,
+				decResult.Plaintext,
+				messageID,
+				string(info),
+				32,
+			)
+			if err != nil {
+				// この key は使えないので次を試す
+				continue
+			}
+
+			fmt.Printf("Derived key length: %d\n", len(key))
+
+			// キーコミットメント確認
+			// https://github.com/awslabs/aws-encryption-sdk-specification/blob/master/framework/transitive-requirements.md
+			// algorithmSuitData
+			commitment, err := hkdf.Key(
+				sha512.New,
+				decResult.Plaintext,
+				messageID,
+				"COMMITKEY",
+				32,
+			)
+			if err != nil {
+				continue
+			}
+
+			if subtle.ConstantTimeCompare(commitment, algorithmSuitData) != 1 {
+				// このDataKeyはメッセージのコミットメントと一致しない
+				continue
+			}
+
+			derivedKey = key
+			break
+		}
+	}
+
+	if derivedKey == nil {
+		panic("usable encrypted data key was not found")
+	}
+
 }
